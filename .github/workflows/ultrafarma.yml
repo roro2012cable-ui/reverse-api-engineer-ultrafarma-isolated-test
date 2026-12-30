@@ -44,6 +44,9 @@ jobs:
         working-directory: rae-src
         run: uv sync --locked --extra manual
 
+      - name: Install Ultrafarma HTML client dependency
+        run: python -m pip install --disable-pip-version-check beautifulsoup4==4.14.3
+
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
