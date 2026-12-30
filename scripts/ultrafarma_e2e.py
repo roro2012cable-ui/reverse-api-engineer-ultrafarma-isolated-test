@@ -133,6 +133,43 @@ def main() -> int:
     try:
         model_info = asyncio.run(verify_free_model(base_url))
         (artifacts / "model.json").write_text(json.dumps(model_info, indent=2), encoding="utf-8")
+ 
+        # Deterministic baseline: run the checked-in Ultrafarma client first.
+        client_source = Path(__file__).with_name("ultrafarma-html-client") / "api_client.py"
+        if not client_source.is_file():
+            raise RuntimeError(f"Required Ultrafarma API client is missing: {client_source}")
+        client_copy = artifacts / "api_client.py"
+        client_copy.write_bytes(client_source.read_bytes())
+        client_proc = subprocess.run(
+            [sys.executable, str(client_source), QUERY, "--limit", "10", "--pages", "3", "--details"],
+            cwd=artifacts, capture_output=True, text=True, encoding="utf-8",
+            timeout=180, env=os.environ.copy(),
+        )
+        (artifacts / "api_client.stdout.log").write_text(client_proc.stdout, encoding="utf-8")
+        (artifacts / "api_client.stderr.log").write_text(client_proc.stderr, encoding="utf-8")
+        if client_proc.returncode != 0:
+            raise RuntimeError(
+                f"Checked-in api_client.py failed with exit {client_proc.returncode}: "
+                f"{client_proc.stderr[-6000:]}"
+            )
+        try:
+            client_result = json.loads(client_proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"api_client.py did not return valid JSON: {client_proc.stdout[-4000:]}") from exc
+        products = client_result.get("results") or []
+        if not products:
+            raise RuntimeError(f"api_client.py returned zero products for {QUERY}: {client_result}")
+        if not any("myrafer" in str(item.get("product_name", "")).casefold() for item in products):
+            raise RuntimeError(f"api_client.py returned products, but no Myrafer match: {products[:3]}")
+        (artifacts / "api_client_result.json").write_text(
+            json.dumps(client_result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        (artifacts / "api_client_summary.json").write_text(json.dumps({
+            "status": "ok", "query": QUERY, "result_count": len(products),
+            "pages_fetched": client_result.get("pages_fetched"),
+            "details_fetched": client_result.get("details_fetched"),
+            "script_sha256": hashlib.sha256(client_source.read_bytes()).hexdigest(),
+        }, indent=2), encoding="utf-8")
         prompt = (
             f"On the public Ultrafarma website, use the visible search interface to search for '{QUERY}'. "
             "Read the search results and inspect the normal public network requests made by that search. "
@@ -177,6 +214,7 @@ def main() -> int:
             "target": START_URL,
             "query": QUERY,
             "model": model_info,
+            "api_client": {"status": "ok", "result_count": len(products), "details_fetched": client_result.get("details_fetched"), "script_sha256": hashlib.sha256(client_source.read_bytes()).hexdigest()},
             "browser": browser,
             "run_id": generated.get("run_id"),
             "har_path": str(har_path),
