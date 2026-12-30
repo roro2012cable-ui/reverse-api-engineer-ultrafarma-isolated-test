@@ -1,5 +1,3 @@
-[Reading 304 lines from start (total: 304 lines, 0 remaining)]
-
 #!/usr/bin/env python3
 """Read-only Ultrafarma public HTML client. No login, cookies, cart, or checkout."""
 from __future__ import annotations
