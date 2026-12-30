@@ -12,13 +12,12 @@ concurrency:
 
 jobs:
   ultrafarma-live:
-    name: Public Ultrafarma read-only test (Windows + Chrome)
-    runs-on: windows-latest
-    timeout-minutes: 25
+    name: Public Ultrafarma read-only test (Linux + cached Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       UV_PYTHON: "3.13"
       PYTHONIOENCODING: utf-8
-      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
       PLAYWRIGHT_MCP_BROWSER: chrome
       RAE_ARTIFACTS_DIR: rae-artifacts
     steps:
@@ -41,29 +40,49 @@ jobs:
           python-version: "3.13"
           enable-cache: true
 
+      - name: Install pinned RAE dependencies
+        working-directory: rae-src
+        run: uv sync --locked --extra manual
+
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
-      - name: Verify preinstalled Chrome and PowerShell
-        shell: pwsh
-        run: |
-          $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
-          if (!(Test-Path $chrome)) { throw 'Preinstalled Chrome missing; refusing browser download' }
-          if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7+ required' }
-          "PLAYWRIGHT_MCP_EXECUTABLE_PATH=$chrome" >> $env:GITHUB_ENV
-          (Get-Item $chrome).VersionInfo.ProductVersion
+      - name: Restore Chromium and RAE MCP package caches
+        id: browser-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/.reverse-api/node
+            ~/.npm
+          key: linux-node22-python313-rae-mcp0.0.9-${{ hashFiles('rae-src/uv.lock') }}
 
-      - name: Install pinned RAE dependencies
+      - name: Install Chromium system libraries
         working-directory: rae-src
-        run: uv sync --locked --extra manual
+        run: uv run --no-sync python -m playwright install-deps chromium
+
+      - name: Install Chromium on cache miss
+        if: steps.browser-cache.outputs.cache-hit != 'true'
+        working-directory: rae-src
+        run: uv run --no-sync python -m playwright install chromium
+
+      - name: Point RAE Playwright MCP to cached Chromium
+        working-directory: rae-src
+        shell: bash
+        run: |
+          CHROMIUM_PATH="$(uv run --no-sync python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          test -x "$CHROMIUM_PATH"
+          echo "PLAYWRIGHT_MCP_EXECUTABLE_PATH=$CHROMIUM_PATH" >> "$GITHUB_ENV"
+          echo "Chromium executable: $CHROMIUM_PATH"
+          "$CHROMIUM_PATH" --version
+          echo "Chromium cache hit: ${{ steps.browser-cache.outputs.cache-hit }}"
 
       - name: Warm the pinned OpenCode package
         run: npx --yes @opencode/cli@2.6.6 --version
 
       - name: Run RAE against public Ultrafarma
-        shell: pwsh
         run: uv run --project rae-src --no-sync python scripts/ultrafarma_e2e.py
 
       - name: Preserve logs, HAR and generated client
