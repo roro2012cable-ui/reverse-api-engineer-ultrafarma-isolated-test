@@ -47,7 +47,6 @@ async def verify_free_model(base_url: str) -> dict:
 
 
 def invoke_cli(args: list[str], cwd: Path, timeout: int) -> dict:
-    # Patch the app directory only in this child process. All RAE config/state stays under artifacts.
     code = (
         "import os; from pathlib import Path; import reverse_api.paths as p; "
         "p.get_app_dir=lambda: Path(os.environ['RAE_E2E_CONFIG_DIR']); "
@@ -84,6 +83,8 @@ def main() -> int:
     config_dir = artifacts / "rae-config"
     config_dir.mkdir()
     config_path = config_dir / "config.json"
+    har_dir = config_dir / "runs" / "har"
+    har_dir.mkdir(parents=True)
     paths.get_app_dir = lambda: config_dir
 
     with socket.socket() as probe:
@@ -109,16 +110,17 @@ def main() -> int:
         }),
         "PLAYWRIGHT_MCP_ISOLATED": "true",
         "PLAYWRIGHT_MCP_BROWSER": "chrome",
+        "PLAYWRIGHT_MCP_SAVE_HAR_PATH": str(har_dir),
         "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1",
         "PYTHONIOENCODING": "utf-8",
     })
-    # Do not inherit API credentials or optional provider configuration from the runner.
     for key in list(os.environ):
         if key.endswith(("_API_KEY", "_AUTH_TOKEN")) or key in {
             "OPENCODE_CONFIG", "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD",
             "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN",
         }:
             os.environ.pop(key, None)
+    os.environ.pop("RAE_OPENCODE_PACKAGE", None)
 
     config_path.write_text(json.dumps({
         "sdk": "opencode",
@@ -132,7 +134,6 @@ def main() -> int:
     try:
         model_info = asyncio.run(verify_free_model(base_url))
         (artifacts / "model.json").write_text(json.dumps(model_info, indent=2), encoding="utf-8")
-
         prompt = (
             f"On the public Ultrafarma website, use the visible search interface to search for '{QUERY}'. "
             "Read the search results and inspect the normal public network requests made by that search. "
@@ -159,7 +160,6 @@ def main() -> int:
         if not har_path.is_file():
             raise RuntimeError(f"Browser HAR capture not found: {har_path}")
 
-        # Execute the generated client through RAE's runner, not a hand-written substitute.
         replayed = invoke_cli([
             "run", str(generated["run_id"]), "--file", script_path.name,
             "--json", "--auto-install",
