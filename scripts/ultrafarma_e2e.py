@@ -111,7 +111,6 @@ def main() -> int:
         "PLAYWRIGHT_MCP_ISOLATED": "true",
         "PLAYWRIGHT_MCP_BROWSER": "chrome",
         "PLAYWRIGHT_MCP_SAVE_HAR_PATH": str(har_dir),
-        "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1",
         "PYTHONIOENCODING": "utf-8",
     })
     for key in list(os.environ):
