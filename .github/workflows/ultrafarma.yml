@@ -1,8 +1,6 @@
 name: RAE Ultrafarma isolated test
 
 "on":
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
