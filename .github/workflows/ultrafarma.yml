@@ -1,0 +1,76 @@
+name: RAE Ultrafarma isolated test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rae-ultrafarma-isolated
+  cancel-in-progress: false
+
+jobs:
+  ultrafarma-live:
+    name: Public Ultrafarma read-only test (Windows + Chrome)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      UV_PYTHON: "3.13"
+      PYTHONIOENCODING: utf-8
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+      PLAYWRIGHT_MCP_BROWSER: chrome
+      RAE_ARTIFACTS_DIR: \${{ runner.temp }}\rae-ultrafarma-artifacts
+    steps:
+      - name: Checkout isolated test repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned public RAE source (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: kalil0321/reverse-api-engineer
+          ref: dca472c9d3ac82ec568c71670dd68b83a2abfd19
+          path: rae-src
+          persist-credentials: false
+
+      - name: Set up Python tooling
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify preinstalled Chrome and PowerShell
+        shell: pwsh
+        run: |
+          $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+          if (!(Test-Path $chrome)) { throw 'Preinstalled Chrome missing; refusing browser download' }
+          if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7+ required' }
+          "PLAYWRIGHT_MCP_EXECUTABLE_PATH=$chrome" >> $env:GITHUB_ENV
+          (Get-Item $chrome).VersionInfo.ProductVersion
+
+      - name: Install pinned RAE dependencies
+        working-directory: rae-src
+        run: uv sync --locked --extra manual
+
+      - name: Warm the pinned OpenCode package
+        run: npx --yes @opencode/cli@2.6.6 --version
+
+      - name: Run RAE against public Ultrafarma
+        shell: pwsh
+        run: uv run --project rae-src --no-sync python scripts/ultrafarma_e2e.py
+
+      - name: Preserve logs, HAR and generated client
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rae-ultrafarma-evidence
+          path: \${{ runner.temp }}\rae-ultrafarma-artifacts
+          if-no-files-found: warn
+          retention-days: 7
