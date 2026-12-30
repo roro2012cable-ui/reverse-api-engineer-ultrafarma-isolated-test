@@ -20,7 +20,7 @@ jobs:
       PYTHONIOENCODING: utf-8
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
       PLAYWRIGHT_MCP_BROWSER: chrome
-      RAE_ARTIFACTS_DIR: ${{ runner.temp }}\\rae-ultrafarma-artifacts
+      RAE_ARTIFACTS_DIR: ${{ runner.temp }}/rae-ultrafarma-artifacts
     steps:
       - name: Checkout isolated test repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
