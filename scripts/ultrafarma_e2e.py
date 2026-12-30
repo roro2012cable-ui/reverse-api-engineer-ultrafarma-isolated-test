@@ -1,0 +1,209 @@
+"""Isolated RAE acceptance test against Ultrafarma's public catalog.
+
+No login, cookies, checkout, cart mutation, private endpoints, or personal credentials.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from importlib.metadata import version
+from pathlib import Path
+
+from reverse_api import paths
+from reverse_api.engines.opencode.catalog import (
+    get_opencode_model_catalog,
+    opencode_model_is_free,
+    opencode_model_is_selectable,
+)
+from reverse_api.engines.opencode.client import opencode_client
+from reverse_api.engines.opencode.managed import (
+    opencode_password,
+    stop_managed_opencode_server,
+)
+from reverse_api.engines.opencode.server import ensure_opencode_server
+
+UPSTREAM_COMMIT = "dca472c9d3ac82ec568c71670dd68b83a2abfd19"
+START_URL = "https://www.ultrafarma.com.br/"
+QUERY = "Myrafer 400"
+MODEL = "big-pickle"
+
+
+async def verify_free_model(base_url: str) -> dict:
+    async with opencode_client(base_url) as client:
+        await ensure_opencode_server(client, base_url=base_url)
+        catalog = await get_opencode_model_catalog(client)
+    provider = next((p for p in catalog["providers"] if p.get("id") == "opencode"), {})
+    model = provider.get("models", {}).get(MODEL, {})
+    if not opencode_model_is_selectable(model) or not opencode_model_is_free("opencode", MODEL, model):
+        raise RuntimeError(f"opencode/{MODEL} is unavailable or not explicitly free; stopping without fallback")
+    os.environ["OPENCODE_PASSWORD"] = opencode_password(base_url)
+    return {"provider": "opencode", "model": MODEL, "cost": model.get("cost")}
+
+
+def invoke_cli(args: list[str], cwd: Path, timeout: int) -> dict:
+    # Patch the app directory only in this child process. All RAE config/state stays under artifacts.
+    code = (
+        "import os; from pathlib import Path; import reverse_api.paths as p; "
+        "p.get_app_dir=lambda: Path(os.environ['RAE_E2E_CONFIG_DIR']); "
+        "from reverse_api.cli import main; main()"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+        env=os.environ.copy(),
+    )
+    (cwd / (args[0] + ".stdout.log")).write_text(proc.stdout, encoding="utf-8")
+    (cwd / (args[0] + ".stderr.log")).write_text(proc.stderr, encoding="utf-8")
+    if proc.returncode:
+        raise RuntimeError(
+            f"RAE {args[0]} failed with exit {proc.returncode}\n"
+            f"STDERR:\n{proc.stderr[-8000:]}\nSTDOUT:\n{proc.stdout[-8000:]}"
+        )
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"RAE {args[0]} did not return JSON: {proc.stdout[-4000:]}") from exc
+    if payload.get("status") != "ok":
+        raise RuntimeError(f"RAE {args[0]} returned non-ok status: {payload}")
+    return payload
+
+
+def main() -> int:
+    artifacts = Path(os.environ.get("RAE_ARTIFACTS_DIR", "rae-artifacts")).resolve()
+    artifacts.mkdir(parents=True, exist_ok=False)
+    config_dir = artifacts / "rae-config"
+    config_dir.mkdir()
+    config_path = config_dir / "config.json"
+    paths.get_app_dir = lambda: config_dir
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        base_url = f"http://127.0.0.1:{probe.getsockname()[1]}"
+
+    os.environ.update({
+        "RAE_E2E_CONFIG_DIR": str(config_dir),
+        "OPENCODE_BASE_URL": base_url,
+        "XDG_CONFIG_HOME": str(artifacts / "xdg-config"),
+        "XDG_DATA_HOME": str(artifacts / "xdg-data"),
+        "XDG_CACHE_HOME": str(artifacts / "xdg-cache"),
+        "XDG_STATE_HOME": str(artifacts / "xdg-state"),
+        "OPENCODE_CONFIG_DIR": str(artifacts / "opencode-config"),
+        "OPENCODE_CONFIG_CONTENT": json.dumps({
+            "model": {"providerID": "opencode", "model": MODEL},
+            "agents": {"title": {"model": {"providerID": "opencode", "model": MODEL}}},
+            "share": "disabled",
+            "policies": [
+                {"action": "provider.use", "resource": "*", "effect": "deny"},
+                {"action": "provider.use", "resource": "opencode", "effect": "allow"},
+            ],
+        }),
+        "PLAYWRIGHT_MCP_ISOLATED": "true",
+        "PLAYWRIGHT_MCP_BROWSER": "chrome",
+        "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1",
+        "PYTHONIOENCODING": "utf-8",
+    })
+    # Do not inherit API credentials or optional provider configuration from the runner.
+    for key in list(os.environ):
+        if key.endswith(("_API_KEY", "_AUTH_TOKEN")) or key in {
+            "OPENCODE_CONFIG", "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD",
+            "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN",
+        }:
+            os.environ.pop(key, None)
+
+    config_path.write_text(json.dumps({
+        "sdk": "opencode",
+        "opencode_provider": "opencode",
+        "opencode_model": MODEL,
+        "output_language": "python",
+        "real_time_sync": False,
+        "agent_provider": "auto",
+    }), encoding="utf-8")
+
+    try:
+        model_info = asyncio.run(verify_free_model(base_url))
+        (artifacts / "model.json").write_text(json.dumps(model_info, indent=2), encoding="utf-8")
+
+        prompt = (
+            f"On the public Ultrafarma website, use the visible search interface to search for '{QUERY}'. "
+            "Read the search results and inspect the normal public network requests made by that search. "
+            "Generate a Python client for the public product-search request. The client must accept a "
+            "search term as an argument (default to 'Myrafer 400'), make a fresh read-only request, and "
+            "print the returned product data as JSON, preserving useful fields such as product name, "
+            "presentation, price and availability when the site provides them. Include a runnable example. "
+            "Use only public pages and ordinary public requests observed during this browser session. "
+            "Do not log in, access accounts, use cookies from any personal browser, add to cart, buy, "
+            "submit forms other than the public search field, call private APIs, bypass bot protections, "
+            "or use stealth. Do not hardcode the observed product results. Stop if the site blocks access."
+        )
+        generated = invoke_cli([
+            "agent", "--headless", "--json", "--url", START_URL, "--prompt", prompt,
+        ], artifacts, 600)
+
+        browser = generated.get("browser") or {}
+        if browser.get("status") != "ok":
+            raise RuntimeError(f"Browser did not complete successfully: {browser}")
+        script_path = Path(generated.get("script_path") or "")
+        if not script_path.is_file() or script_path.stat().st_size == 0:
+            raise RuntimeError(f"Generated Python client not found: {script_path}")
+        har_path = Path(generated.get("har_path") or "")
+        if not har_path.is_file():
+            raise RuntimeError(f"Browser HAR capture not found: {har_path}")
+
+        # Execute the generated client through RAE's runner, not a hand-written substitute.
+        replayed = invoke_cli([
+            "run", str(generated["run_id"]), "--file", script_path.name,
+            "--json", "--auto-install",
+        ], artifacts, 180)
+        stdout = str(replayed.get("stdout", ""))
+        combined = stdout + "\n" + str(replayed)
+        if replayed.get("returncode") != 0:
+            raise RuntimeError(f"Generated client returned non-zero: {replayed}")
+        if not re.search(r"myrafer", combined, re.IGNORECASE):
+            raise RuntimeError("Generated client ran but its output did not contain the requested Myrafer result")
+
+        report = {
+            "status": "ok",
+            "upstream_commit": UPSTREAM_COMMIT,
+            "rae_version": version("reverse-api-engineer"),
+            "target": START_URL,
+            "query": QUERY,
+            "model": model_info,
+            "browser": browser,
+            "run_id": generated.get("run_id"),
+            "har_path": str(har_path),
+            "script_path": str(script_path),
+            "script_sha256": hashlib.sha256(script_path.read_bytes()).hexdigest(),
+            "generated_report": generated.get("report"),
+            "client_execution": replayed,
+            "read_only_scope": True,
+        }
+        (artifacts / "result.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(report, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        failure = {
+            "status": "failed",
+            "upstream_commit": UPSTREAM_COMMIT,
+            "target": START_URL,
+            "query": QUERY,
+            "error": repr(exc),
+        }
+        (artifacts / "failure.json").write_text(json.dumps(failure, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(failure, ensure_ascii=False), file=sys.stderr)
+        raise
+    finally:
+        stop_managed_opencode_server()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
