@@ -52,12 +52,97 @@ jobs:
       - name: Install Chromium headless shell
         run: python -m playwright install chromium --only-shell
 
-      - name: Check Ultrafarma in GitHub's Chromium
-        run: python scripts/ultrafarma_browser_probe.py Myrafer --output-dir ultrafarma-browser-evidence
-
-      - name: Run the original local API against Ultrafarma
+      # The browser check and API client are independent read-only operations.
+      # Start both before waiting for either one; keep their outputs in separate files.
+      - name: Run browser check and original API in parallel
         run: |
-          python scripts/ultrafarma-html-client/api_client.py Myrafer --limit 10 --pages 3 --details > ultrafarma-browser-evidence/api-client-result.json
+          python - <<'PY'
+          import json
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          root = Path("ultrafarma-browser-evidence")
+          root.mkdir(parents=True, exist_ok=True)
+
+          browser_stdout_path = root / "browser-probe.stdout.log"
+          browser_stderr_path = root / "browser-probe.stderr.log"
+          api_output_path = root / "api-client-result.json"
+          api_stderr_path = root / "api-client.stderr.log"
+
+          wall_started = time.perf_counter()
+          with (
+              browser_stdout_path.open("w", encoding="utf-8") as browser_stdout,
+              browser_stderr_path.open("w", encoding="utf-8") as browser_stderr,
+              api_output_path.open("w", encoding="utf-8") as api_output,
+              api_stderr_path.open("w", encoding="utf-8") as api_stderr,
+          ):
+              browser_started = time.perf_counter()
+              browser = subprocess.Popen(
+                  [
+                      sys.executable,
+                      "scripts/ultrafarma_browser_probe.py",
+                      "Myrafer",
+                      "--output-dir",
+                      str(root),
+                  ],
+                  stdout=browser_stdout,
+                  stderr=browser_stderr,
+              )
+
+              api_started = time.perf_counter()
+              api = subprocess.Popen(
+                  [
+                      sys.executable,
+                      "scripts/ultrafarma-html-client/api_client.py",
+                      "Myrafer",
+                      "--limit",
+                      "10",
+                      "--pages",
+                      "3",
+                      "--details",
+                  ],
+                  stdout=api_output,
+                  stderr=api_stderr,
+              )
+
+              browser_status = browser.wait()
+              browser_seconds = time.perf_counter() - browser_started
+              api_status = api.wait()
+              api_seconds = time.perf_counter() - api_started
+
+          wall_seconds = time.perf_counter() - wall_started
+          timing = {
+              "execution_mode": "parallel",
+              "browser_exit_code": browser_status,
+              "api_exit_code": api_status,
+              "browser_process_seconds": round(browser_seconds, 3),
+              "api_process_seconds": round(api_seconds, 3),
+              "parallel_wall_seconds": round(wall_seconds, 3),
+          }
+          (root / "parallel-run-timing.json").write_text(
+              json.dumps(timing, ensure_ascii=False, indent=2),
+              encoding="utf-8",
+          )
+
+          print("Parallel execution timing:")
+          print(json.dumps(timing, ensure_ascii=False, indent=2))
+          print("\nBrowser probe stdout:")
+          print(browser_stdout_path.read_text(encoding="utf-8", errors="replace"))
+          if browser_stderr_path.stat().st_size:
+              print("Browser probe stderr:")
+              print(browser_stderr_path.read_text(encoding="utf-8", errors="replace"))
+          if api_stderr_path.stat().st_size:
+              print("API client stderr:")
+              print(api_stderr_path.read_text(encoding="utf-8", errors="replace"))
+
+          if browser_status != 0 or api_status != 0:
+              raise SystemExit(
+                  f"Parallel task failed: browser_exit_code={browser_status}, "
+                  f"api_exit_code={api_status}"
+              )
+          PY
 
       - name: Validate API result and report browser access
         run: |
@@ -67,6 +152,7 @@ jobs:
           root = Path("ultrafarma-browser-evidence")
           browser = json.loads((root / "browser-result.json").read_text(encoding="utf-8"))
           api = json.loads((root / "api-client-result.json").read_text(encoding="utf-8"))
+          timing = json.loads((root / "parallel-run-timing.json").read_text(encoding="utf-8"))
           products = api.get("results", [])
           match = next((p for p in products if str(p.get("product_code")) == "813265"), None)
           summary = {
@@ -83,6 +169,7 @@ jobs:
               "myrafer_400_pix_brl": match.get("pix_price_brl") if match else None,
               "myrafer_400_stock": match.get("stock_status") if match else None,
               "myrafer_400_url": match.get("product_url") if match else None,
+              "parallel_timing": timing,
           }
           (root / "verification-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
           print(json.dumps(summary, ensure_ascii=False, indent=2))
