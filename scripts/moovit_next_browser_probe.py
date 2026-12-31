@@ -156,21 +156,23 @@ def main() -> int:
 
         page.on("response", on_response)
         try:
-            response = page.goto(START_URL, wait_until="domcontentloaded", timeout=45000)
+            response = None
+            # Arm the response waiter before navigation so a very fast API
+            # response cannot slip between page.goto() and the waiter.
+            try:
+                with page.expect_response(
+                    lambda item: urlparse(item.url).path.endswith(REFRESH_PATH),
+                    timeout=30000,
+                ):
+                    response = page.goto(START_URL, wait_until="commit", timeout=45000)
+            except PlaywrightTimeoutError:
+                # A response timeout after navigation is handled below as a
+                # missing refresh; a navigation timeout remains a page error.
+                if response is None:
+                    raise
+
             document_status = response.status if response else None
             final_url = page.url
-
-            # Wait for the actual network response event instead of polling
-            # every 250 ms. The permanent listener above captures its JSON.
-            if not refresh_responses:
-                try:
-                    page.wait_for_event(
-                        "response",
-                        predicate=lambda item: urlparse(item.url).path.endswith(REFRESH_PATH),
-                        timeout=30000,
-                    )
-                except PlaywrightTimeoutError:
-                    pass
 
             title = page.title()
             try:
