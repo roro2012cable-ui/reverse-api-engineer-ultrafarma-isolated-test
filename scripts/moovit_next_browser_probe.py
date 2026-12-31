@@ -174,6 +174,18 @@ def main() -> int:
 
         page.on("request", on_request)
         page.on("response", on_response)
+        page.on("domcontentloaded", lambda: record_domcontentloaded())
+        page.on("load", lambda: record_load())
+        def record_domcontentloaded():
+            nonlocal domcontentloaded_elapsed_ms
+            if navigation_started is not None:
+                domcontentloaded_elapsed_ms = round((time.perf_counter() - navigation_started) * 1000, 1)
+
+        def record_load():
+            nonlocal load_elapsed_ms
+            if navigation_started is not None:
+                load_elapsed_ms = round((time.perf_counter() - navigation_started) * 1000, 1)
+
         try:
             response = None
             navigation_started = time.perf_counter()
@@ -185,7 +197,7 @@ def main() -> int:
                     timeout=30000,
                 ):
                     response = page.goto(START_URL, wait_until="commit", timeout=45000)
-                commit_elapsed_ms = round((time.perf_counter() - navigation_started) * 1000, 1)
+                    commit_elapsed_ms = round((time.perf_counter() - navigation_started) * 1000, 1)
             except PlaywrightTimeoutError:
                 # A response timeout after navigation is handled below as a
                 # missing refresh; a navigation timeout remains a page error.
@@ -194,17 +206,6 @@ def main() -> int:
 
             document_status = response.status if response else None
             final_url = page.url
-            try:
-                page.wait_for_load_state("domcontentloaded", timeout=15000)
-                domcontentloaded_elapsed_ms = round((time.perf_counter() - navigation_started) * 1000, 1)
-            except PlaywrightTimeoutError:
-                pass
-            try:
-                page.wait_for_load_state("load", timeout=5000)
-                load_elapsed_ms = round((time.perf_counter() - navigation_started) * 1000, 1)
-            except PlaywrightTimeoutError:
-                pass
-
             title = page.title()
             try:
                 visible_text = page.locator("body").inner_text(timeout=5000)[:8000]
