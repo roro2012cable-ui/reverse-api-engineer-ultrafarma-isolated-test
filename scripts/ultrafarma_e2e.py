@@ -110,6 +110,8 @@ def main() -> int:
         }),
         "PLAYWRIGHT_MCP_ISOLATED": "true",
         "PLAYWRIGHT_MCP_BROWSER": "chrome",
+        "PLAYWRIGHT_MCP_HEADLESS": "true",
+        "PLAYWRIGHT_MCP_NO_SANDBOX": "true",
         "PLAYWRIGHT_MCP_SAVE_HAR_PATH": str(har_dir),
         "PYTHONIOENCODING": "utf-8",
     })
@@ -151,7 +153,7 @@ def main() -> int:
             client_proc = subprocess.run(
                 [sys.executable, str(client_source), candidate, "--limit", "20", "--pages", "1"],
                 cwd=artifacts, capture_output=True, text=True, encoding="utf-8",
-                timeout=120, env=os.environ.copy(),
+                timeout=30, env=os.environ.copy(),
             )
             variant_report = {
                 "query": candidate,
@@ -219,7 +221,7 @@ def main() -> int:
         )
         generated = invoke_cli([
             "agent", "--headless", "--json", "--url", START_URL, "--prompt", prompt,
-        ], artifacts, 600)
+        ], artifacts, 90)
 
         browser = generated.get("browser") or {}
         if browser.get("status") != "ok":
@@ -234,7 +236,7 @@ def main() -> int:
         replayed = invoke_cli([
             "run", str(generated["run_id"]), "--file", script_path.name,
             "--json", "--auto-install",
-        ], artifacts, 180)
+        ], artifacts, 60)
         stdout = str(replayed.get("stdout", ""))
         combined = stdout + "\n" + str(replayed)
         if replayed.get("returncode") != 0:
