@@ -107,10 +107,23 @@ jobs:
                   stderr=api_stderr,
               )
 
-              browser_status = browser.wait()
-              browser_seconds = time.perf_counter() - browser_started
-              api_status = api.wait()
-              api_seconds = time.perf_counter() - api_started
+              # Poll both processes so each duration ends when that process exits,
+              # rather than including the other process's remaining wait time.
+              browser_finished = None
+              api_finished = None
+              while browser_finished is None or api_finished is None:
+                  now = time.perf_counter()
+                  if browser_finished is None and browser.poll() is not None:
+                      browser_finished = now
+                  if api_finished is None and api.poll() is not None:
+                      api_finished = now
+                  if browser_finished is None or api_finished is None:
+                      time.sleep(0.05)
+
+              browser_status = browser.returncode
+              api_status = api.returncode
+              browser_seconds = browser_finished - browser_started
+              api_seconds = api_finished - api_started
 
           wall_seconds = time.perf_counter() - wall_started
           timing = {
