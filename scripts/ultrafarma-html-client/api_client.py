@@ -303,4 +303,3 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 
-[executed on device: Thor (56003a1f-0f37-4d05-88e6-517d29753af5)]
