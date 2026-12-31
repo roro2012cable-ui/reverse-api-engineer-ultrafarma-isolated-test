@@ -1,4 +1,4 @@
-name: RAE Ultrafarma isolated test
+name: Ultrafarma API and Chromium verification
 
 "on":
   push:
@@ -9,95 +9,82 @@ permissions:
   contents: read
 
 concurrency:
-  group: rae-ultrafarma-isolated
+  group: ultrafarma-api-browser-verification
   cancel-in-progress: false
 
 jobs:
-  ultrafarma-live:
-    name: Public Ultrafarma read-only test (Linux + cached Chromium)
+  verify:
+    name: Original API + public Chromium check
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      UV_PYTHON: "3.13"
-      PYTHONIOENCODING: utf-8
-      PLAYWRIGHT_MCP_BROWSER: chrome
-      PLAYWRIGHT_MCP_HEADLESS: "true"
-      PLAYWRIGHT_MCP_NO_SANDBOX: "true"
-      RAE_ARTIFACTS_DIR: rae-artifacts
+    timeout-minutes: 10
     steps:
       - name: Checkout isolated test repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Checkout pinned public RAE source (read-only)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: kalil0321/reverse-api-engineer
-          ref: dca472c9d3ac82ec568c71670dd68b83a2abfd19
-          path: rae-src
-          persist-credentials: false
-
-      - name: Set up Python tooling
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-          enable-cache: true
+          cache: pip
 
-      - name: Install pinned RAE dependencies
-        working-directory: rae-src
-        run: uv sync --locked --extra manual
+      - name: Install API and browser dependencies
+        run: python -m pip install --disable-pip-version-check beautifulsoup4==4.14.3 playwright==1.57.0
 
-      - name: Install Ultrafarma HTML client dependency
-        working-directory: rae-src
-        run: uv pip install --python .venv/bin/python beautifulsoup4==4.14.3
-
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
-
-      - name: Restore Chromium and RAE MCP package caches
-        id: browser-cache
+      - name: Restore Chromium cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.reverse-api/node
-            ~/.npm
-          key: linux-node22-python313-rae-mcp0.0.9-${{ hashFiles('rae-src/uv.lock') }}
+          path: ~/.cache/ms-playwright
+          key: ultrafarma-chromium-${{ runner.os }}-playwright-1.57.0
 
-      - name: Install Chromium system libraries
-        working-directory: rae-src
-        run: uv run --no-sync python -m playwright install-deps chromium
+      - name: Install Chromium and system dependencies
+        run: python -m playwright install --with-deps chromium
 
-      - name: Install Chromium on cache miss
-        if: steps.browser-cache.outputs.cache-hit != 'true'
-        working-directory: rae-src
-        run: uv run --no-sync python -m playwright install chromium
+      - name: Check Ultrafarma in GitHub's Chromium
+        run: python scripts/ultrafarma_browser_probe.py Myrafer --output-dir ultrafarma-browser-evidence
 
-      - name: Point RAE Playwright MCP to cached Chromium
-        working-directory: rae-src
-        shell: bash
+      - name: Run the original local API against Ultrafarma
         run: |
-          CHROMIUM_PATH="$(uv run --no-sync python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
-          test -x "$CHROMIUM_PATH"
-          echo "PLAYWRIGHT_MCP_EXECUTABLE_PATH=$CHROMIUM_PATH" >> "$GITHUB_ENV"
-          echo "Chromium executable: $CHROMIUM_PATH"
-          "$CHROMIUM_PATH" --version
-          echo "Chromium cache hit: ${{ steps.browser-cache.outputs.cache-hit }}"
+          python scripts/ultrafarma-html-client/api_client.py Myrafer --limit 10 --pages 3 --details > ultrafarma-browser-evidence/api-client-result.json
 
-      - name: Warm the pinned OpenCode package
-        run: npx --yes @opencode/cli@2.6.6 --version
+      - name: Validate API result and report browser access
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path("ultrafarma-browser-evidence")
+          browser = json.loads((root / "browser-result.json").read_text(encoding="utf-8"))
+          api = json.loads((root / "api-client-result.json").read_text(encoding="utf-8"))
+          products = api.get("results", [])
+          match = next((p for p in products if str(p.get("product_code")) == "813265"), None)
+          summary = {
+              "browser_access_status": browser.get("access_status"),
+              "browser_http_status": browser.get("http_status"),
+              "browser_challenge_markers": browser.get("challenge_markers"),
+              "browser_myrafer_visible": browser.get("myrafer_visible_in_page_text"),
+              "api_query": api.get("query"),
+              "api_result_count": api.get("result_count"),
+              "api_details_fetched": api.get("details_fetched"),
+              "myrafer_400_found": bool(match),
+              "myrafer_400_name": match.get("product_name") if match else None,
+              "myrafer_400_pix_brl": match.get("pix_price_brl") if match else None,
+              "myrafer_400_stock": match.get("stock_status") if match else None,
+              "myrafer_400_url": match.get("product_url") if match else None,
+          }
+          (root / "verification-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+          print(json.dumps(summary, ensure_ascii=False, indent=2))
+          if browser.get("browser_blocked"):
+              raise SystemExit("Ultrafarma blocked the GitHub Chromium browser session.")
+          if not match:
+              raise SystemExit("The original API did not return Myrafer 400 (product code 813265).")
+          PY
 
-      - name: Run RAE against public Ultrafarma
-        run: uv run --project rae-src --no-sync python scripts/ultrafarma_e2e.py
-
-      - name: Preserve logs, HAR and generated client
+      - name: Upload browser and API evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: rae-ultrafarma-evidence
-          path: rae-artifacts
+          name: ultrafarma-api-browser-evidence
+          path: ultrafarma-browser-evidence
           if-no-files-found: warn
           retention-days: 7
