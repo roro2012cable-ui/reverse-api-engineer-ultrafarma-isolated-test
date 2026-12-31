@@ -1,6 +1,11 @@
 name: Moovit Next isolated Chromium probe
 
 "on":
+  push:
+    branches: [moovit-next-browser-test]
+    paths:
+      - ".github/workflows/moovit-next-browser.yml"
+      - "scripts/moovit_next_browser_probe.py"
   workflow_dispatch:
 
 permissions:
