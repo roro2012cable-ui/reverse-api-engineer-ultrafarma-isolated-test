@@ -74,6 +74,7 @@ jobs:
               "browser_http_status": browser.get("http_status"),
               "browser_challenge_markers": browser.get("challenge_markers"),
               "browser_myrafer_visible": browser.get("myrafer_visible_in_page_text"),
+              "browser_matching_product_card_visible": browser.get("matching_product_card_visible"),
               "api_query": api.get("query"),
               "api_result_count": api.get("result_count"),
               "api_details_fetched": api.get("details_fetched"),
@@ -87,6 +88,8 @@ jobs:
           print(json.dumps(summary, ensure_ascii=False, indent=2))
           if browser.get("browser_blocked"):
               raise SystemExit("Ultrafarma blocked the GitHub Chromium browser session.")
+          if not browser.get("matching_product_card_visible"):
+              raise SystemExit("The browser did not render a visible product card matching the query.")
           if not match:
               raise SystemExit("The original API did not return Myrafer 400 (product code 813265).")
           PY
