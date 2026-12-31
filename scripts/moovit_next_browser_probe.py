@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Capture Moovit Next public refresh JSON using the previously successful graphical Chromium setup."""
+"""Capture Moovit Next public refresh JSON using the graphical Chromium setup."""
 from __future__ import annotations
 
 import json
-import re
 import sys
 import time
 from pathlib import Path
@@ -37,6 +36,7 @@ HTTP_ERROR_MARKERS = (
 
 
 def find_stop_records(value, found):
+    """Find only the exact configured stop IDs in the captured response."""
     if isinstance(value, dict):
         stop_id = value.get("id", value.get("stopId", value.get("stop_id")))
         if stop_id is not None and str(stop_id) in TARGET_STOPS:
@@ -46,6 +46,76 @@ def find_stop_records(value, found):
     elif isinstance(value, list):
         for child in value:
             find_stop_records(child, found)
+
+
+def _contains_stop_id(value, target):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in ("id", "stopId", "stop_id") and str(child) == target:
+                return True
+            if _contains_stop_id(child, target):
+                return True
+    elif isinstance(value, list):
+        return any(_contains_stop_id(child, target) for child in value)
+    return False
+
+
+def summarize_stop_record(record, metadata):
+    """Normalize Moovit's stop -> lines -> arrivals response shape."""
+    line_records = record.get("lines", []) if isinstance(record, dict) else []
+    routes = []
+    flattened_arrivals = []
+
+    if isinstance(line_records, list):
+        for line in line_records:
+            if not isinstance(line, dict):
+                continue
+            route = str(line.get("lineNumber", "")).strip()
+            destination = line.get("destination")
+            arrivals = line.get("arrivals", [])
+            if not isinstance(arrivals, list):
+                arrivals = []
+            routes.append({
+                "line_number": route or None,
+                "destination": destination,
+                "arrival_count": len(arrivals),
+                "arrivals": arrivals,
+            })
+            for arrival in arrivals:
+                if isinstance(arrival, dict):
+                    flattened_arrivals.append({
+                        "line_number": route or None,
+                        "destination": destination,
+                        **arrival,
+                    })
+
+    # Compatibility with an older/alternate response shape where arrivals
+    # are directly attached to the stop object.
+    if not routes and isinstance(record, dict):
+        direct = record.get("arrivals", [])
+        if isinstance(direct, list):
+            flattened_arrivals.extend(
+                item for item in direct if isinstance(item, dict)
+            )
+
+    observed_routes = sorted({
+        item["line_number"] for item in routes if item["line_number"]
+    })
+    expected_routes = metadata["expected_routes"]
+    expected_found = [route for route in expected_routes if route in observed_routes]
+    expected_missing = [route for route in expected_routes if route not in observed_routes]
+
+    return {
+        **metadata,
+        "found": record is not None,
+        "observed_routes": observed_routes,
+        "expected_routes_found": expected_found,
+        "expected_routes_missing": expected_missing,
+        "arrival_count": len(flattened_arrivals),
+        "arrivals": flattened_arrivals,
+        "routes": routes,
+        "raw_stop_record": record,
+    }
 
 
 def main() -> int:
@@ -119,6 +189,8 @@ def main() -> int:
     for item in valid_refresh:
         find_stop_records(item["json"], stop_records)
 
+    # The wrong-direction stop may naturally appear among nearby results.
+    # Record its presence for audit, but never select it or fail the whole probe.
     excluded_seen = any(
         isinstance(item.get("json"), (dict, list))
         and _contains_stop_id(item["json"], EXCLUDED_STOP)
@@ -142,9 +214,8 @@ def main() -> int:
         },
         "target_stops": {},
         "excluded_wrong_direction_stop_3854822_seen": excluded_seen,
+        "excluded_wrong_direction_stop_3854822_selected": False,
         "visible_text_excerpt": visible_text[:2500],
-        # HTTP 202 is not sufficient: inspect the rendered document as well.
-        # Moovit has returned a 202 transport status with an explicit 403 error page.
         "access_status": "blocked" if (
             challenge_hits or http_error_hits or
             (document_status is not None and document_status >= 400)
@@ -155,17 +226,8 @@ def main() -> int:
 
     for stop_id, metadata in TARGET_STOPS.items():
         record = stop_records.get(stop_id)
-        arrivals = record.get("arrivals", []) if isinstance(record, dict) else []
-        report["target_stops"][stop_id] = {
-            **metadata,
-            "found": record is not None,
-            "arrival_count": len(arrivals) if isinstance(arrivals, list) else None,
-            "arrivals": arrivals if isinstance(arrivals, list) else None,
-            "raw_stop_record": record,
-        }
+        report["target_stops"][stop_id] = summarize_stop_record(record, metadata)
 
-    # Keep the complete response only as a short-lived Actions artifact; never
-    # persist request headers, cookies, WAF tokens, or browser storage.
     safe_payload = {
         "responses": [
             {
@@ -198,22 +260,7 @@ def main() -> int:
     if missing:
         print("MOOVIT_TARGET_STOPS_NOT_FOUND: " + ",".join(missing), file=sys.stderr)
         return 4
-    if excluded_seen:
-        print("UNEXPECTED_WRONG_DIRECTION_STOP_PRESENT", file=sys.stderr)
-        return 5
     return 0
-
-
-def _contains_stop_id(value, target):
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if key in ("id", "stopId", "stop_id") and str(child) == target:
-                return True
-            if _contains_stop_id(child, target):
-                return True
-    elif isinstance(value, list):
-        return any(_contains_stop_id(child, target) for child in value)
-    return False
 
 
 if __name__ == "__main__":
