@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Moovit Next browser probe. Uses only the site's normal page flow."""
+"""Capture Moovit Next public refresh JSON using the previously successful graphical Chromium setup."""
 from __future__ import annotations
 
 import json
@@ -59,14 +59,13 @@ def main() -> int:
     page_error = None
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+        browser = p.chromium.launch(headless=False, args=["--no-sandbox"])
         context = browser.new_context(
             locale="pt-BR",
             timezone_id="America/Sao_Paulo",
-            viewport={"width": 1440, "height": 1000},
-            geolocation={"latitude": LATITUDE, "longitude": LONGITUDE, "accuracy": 5},
-            permissions=["geolocation"],
+            geolocation={"latitude": LATITUDE, "longitude": LONGITUDE, "accuracy": 50},
         )
+        context.grant_permissions(["geolocation"], origin="https://moovitapp.com")
         page = context.new_page()
 
         def on_response(response):
@@ -139,7 +138,7 @@ def main() -> int:
         "geolocation": {
             "latitude": LATITUDE,
             "longitude": LONGITUDE,
-            "accuracy_meters": 5,
+            "accuracy_meters": 50,
         },
         "target_stops": {},
         "excluded_wrong_direction_stop_3854822_seen": excluded_seen,
