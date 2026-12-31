@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal, InvalidOperation
 from html import unescape
@@ -18,6 +20,9 @@ BASE = "https://www.ultrafarma.com.br"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 
 
+HTTP_DIAGNOSTICS: list[dict] = []
+
+
 def fetch_html(url: str, timeout: int = 25) -> str:
     req = Request(
         url,
@@ -28,7 +33,36 @@ def fetch_html(url: str, timeout: int = 25) -> str:
         if response.status != 200:
             raise RuntimeError(f"HTTP {response.status} for {url}")
         charset = response.headers.get_content_charset() or "utf-8"
-        return response.read().decode(charset, errors="replace")
+        raw = response.read()
+        html = raw.decode(charset, errors="replace")
+        soup = BeautifulSoup(html, "html.parser")
+        page_text = re.sub(r"\\s+", " ", soup.get_text(" ", strip=True))
+        title = soup.title.get_text(" ", strip=True) if soup.title else None
+        lower_html = html.casefold()
+        HTTP_DIAGNOSTICS.append({
+            "requested_url": url,
+            "final_url": response.geturl(),
+            "http_status": response.status,
+            "content_type": response.headers.get("Content-Type"),
+            "content_length_bytes": len(raw),
+            "title": title,
+            "html_excerpt": html[:1200],
+            "visible_text_excerpt": page_text[:1200],
+            "product_item_class_count": len(soup.select(".product-item")),
+            "product_id_attribute_count": len(soup.select("[data-product-id]")),
+            "product_link_count": len(soup.select("a.product-item-link[href]")),
+            "jsonld_script_count": len(soup.select('script[type="application/ld+json"]')),
+            "possible_challenge_markers": {
+                marker: marker in lower_html
+                for marker in ("captcha", "cloudflare", "access denied", "robot", "verify you are human", "just a moment")
+            },
+        })
+        return html
+
+
+def write_http_diagnostics() -> None:
+    target = Path(os.environ.get("ULTRAFARMA_DIAGNOSTICS_PATH", "ultrafarma-http-diagnostics.json"))
+    target.write_text(json.dumps(HTTP_DIAGNOSTICS, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def money(value: str | None) -> str | None:
@@ -236,6 +270,7 @@ def main() -> int:
 
     try:
         results, pages_fetched = search_products(query, limit, pages)
+        write_http_diagnostics()
         fallback_used = False
         if not results and len(args.query) > 1:
             fallback_used = True
