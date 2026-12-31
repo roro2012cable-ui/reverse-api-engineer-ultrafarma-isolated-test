@@ -29,6 +29,11 @@ CHALLENGE_MARKERS = (
     "access denied", "verify you are human", "captcha", "robot check",
     "request blocked", "acesso negado", "verifique se você é humano",
 )
+HTTP_ERROR_MARKERS = (
+    "error code: 403", "403 forbidden", "internal server error",
+    "this page has been moved, renamed or doesn’t exist anymore",
+    "this page has been moved, renamed or doesn't exist anymore",
+)
 
 
 def find_stop_records(value, found):
@@ -106,6 +111,7 @@ def main() -> int:
 
     page_text = (title + " " + visible_text).casefold()
     challenge_hits = [marker for marker in CHALLENGE_MARKERS if marker in page_text]
+    http_error_hits = [marker for marker in HTTP_ERROR_MARKERS if marker in page_text]
     valid_refresh = [
         item for item in refresh_responses
         if item["http_status"] == 200 and isinstance(item["json"], (dict, list))
@@ -126,6 +132,7 @@ def main() -> int:
         "page_title": title,
         "page_error": page_error,
         "challenge_markers": challenge_hits,
+        "http_error_markers": http_error_hits,
         "refresh_response_count": len(refresh_responses),
         "refresh_http_statuses": [item["http_status"] for item in refresh_responses],
         "refresh_content_types": [item["content_type"] for item in refresh_responses],
@@ -137,7 +144,12 @@ def main() -> int:
         "target_stops": {},
         "excluded_wrong_direction_stop_3854822_seen": excluded_seen,
         "visible_text_excerpt": visible_text[:2500],
-        "access_status": "blocked" if challenge_hits or (document_status and document_status >= 400) else (
+        # HTTP 202 is not sufficient: inspect the rendered document as well.
+        # Moovit has returned a 202 transport status with an explicit 403 error page.
+        "access_status": "blocked" if (
+            challenge_hits or http_error_hits or
+            (document_status is not None and document_status >= 400)
+        ) else (
             "accessible" if document_status and document_status < 400 else "unknown"
         ),
     }
@@ -175,7 +187,10 @@ def main() -> int:
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
     if report["access_status"] != "accessible":
-        print("MOOVIT_PAGE_NOT_ACCESSIBLE", file=sys.stderr)
+        if http_error_hits:
+            print("MOOVIT_RETURNED_ERROR_PAGE: " + "; ".join(http_error_hits), file=sys.stderr)
+        else:
+            print("MOOVIT_PAGE_NOT_ACCESSIBLE", file=sys.stderr)
         return 2
     if not valid_refresh:
         print("MOOVIT_REFRESH_JSON_NOT_CAPTURED", file=sys.stderr)
