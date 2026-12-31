@@ -16,6 +16,7 @@ CHALLENGE_PHRASES = (
     "verify you are human", "access denied", "just a moment",
     "verifique se você é humano", "captcha",
 )
+PRODUCT_SELECTOR = ".product-item, [data-product-id]"
 
 
 def main() -> int:
@@ -42,18 +43,29 @@ def main() -> int:
                 (perf_counter() - navigation_started) * 1000, 1
             )
 
-            # Wait only for meaningful page content or a known access challenge.
-            # Avoid networkidle: analytics and other background requests can keep
-            # the network busy after the product results are already visible.
+            # Wait for a real matching product card, not merely the query text
+            # in the search box/header. A challenge page is also a valid early
+            # terminal condition for the access diagnostic.
             content_wait_started = perf_counter()
             try:
                 page.wait_for_function(
-                    """({query, phrases}) => {
-                        const text = (document.body?.innerText || '').toLowerCase();
-                        return text.includes(query.toLowerCase()) ||
-                               phrases.some(phrase => text.includes(phrase));
+                    """({query, phrases, selector}) => {
+                        const lower = value => (value || '').toLowerCase();
+                        const body = lower(document.body?.innerText);
+                        if (phrases.some(phrase => body.includes(phrase))) return true;
+                        return [...document.querySelectorAll(selector)].some(el => {
+                            const rect = el.getBoundingClientRect();
+                            const style = getComputedStyle(el);
+                            const visible = rect.width > 0 && rect.height > 0 &&
+                                style.display !== 'none' && style.visibility !== 'hidden';
+                            return visible && lower(el.innerText).includes(lower(query));
+                        });
                     }""",
-                    arg={"query": query, "phrases": list(CHALLENGE_PHRASES)},
+                    arg={
+                        "query": query,
+                        "phrases": list(CHALLENGE_PHRASES),
+                        "selector": PRODUCT_SELECTOR,
+                    },
                     timeout=10000,
                 )
                 content_ready = True
@@ -67,6 +79,10 @@ def main() -> int:
             html = page.content()
             title = page.title()
             visible = re.sub(r"\\s+", " ", page.locator("body").inner_text(timeout=10000))
+            card_texts = page.locator(PRODUCT_SELECTOR).all_inner_texts()
+            matching_product_card_visible = any(
+                query.casefold() in card_text.casefold() for card_text in card_texts
+            )
             timings["content_extraction_ms"] = round(
                 (perf_counter() - extraction_started) * 1000, 1
             )
@@ -75,10 +91,6 @@ def main() -> int:
             markers = {phrase: phrase in lower for phrase in CHALLENGE_PHRASES}
             status = response.status if response else None
             blocked = bool((status is not None and status >= 400) or any(markers.values()))
-            try:
-                card_count = page.locator(".product-item, [data-product-id]").count()
-            except Exception:
-                card_count = 0
             timings["total_ms"] = round((perf_counter() - total_started) * 1000, 1)
 
             result = {
@@ -92,7 +104,8 @@ def main() -> int:
                 "access_status": "blocked" if blocked else ("accessible" if status and status < 400 else "unknown"),
                 "content_ready": content_ready,
                 "challenge_markers": markers,
-                "product_card_count": card_count,
+                "product_card_count": len(card_texts),
+                "matching_product_card_visible": matching_product_card_visible,
                 "myrafer_visible_in_page_text": "myrafer" in visible.casefold(),
                 "visible_text_excerpt": visible[:5000],
                 "rendered_html_bytes": len(html.encode("utf-8")),
