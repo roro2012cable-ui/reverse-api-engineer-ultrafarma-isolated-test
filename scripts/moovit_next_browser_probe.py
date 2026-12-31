@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -127,6 +128,13 @@ def main() -> int:
     title = ""
     visible_text = ""
     page_error = None
+    navigation_started = None
+    commit_elapsed_ms = None
+    refresh_elapsed_ms = None
+    response_body_elapsed_ms = None
+    domcontentloaded_elapsed_ms = None
+    load_elapsed_ms = None
+    refresh_request_started = None
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False, args=["--no-sandbox"])
@@ -138,9 +146,18 @@ def main() -> int:
         context.grant_permissions(["geolocation"], origin="https://moovitapp.com")
         page = context.new_page()
 
+        def on_request(request):
+            nonlocal refresh_request_started
+            if urlparse(request.url).path.endswith(REFRESH_PATH):
+                refresh_request_started = time.perf_counter()
+
         def on_response(response):
+            nonlocal refresh_elapsed_ms, response_body_elapsed_ms
             parsed = urlparse(response.url)
             if parsed.path.endswith(REFRESH_PATH):
+                if refresh_request_started is not None:
+                    refresh_elapsed_ms = round((time.perf_counter() - refresh_request_started) * 1000, 1)
+                body_started = time.perf_counter()
                 item = {
                     "url": response.url,
                     "http_status": response.status,
@@ -152,11 +169,14 @@ def main() -> int:
                     item["json"] = response.json()
                 except Exception as exc:  # diagnostic only; never record headers/cookies
                     item["body_error"] = type(exc).__name__
+                response_body_elapsed_ms = round((time.perf_counter() - body_started) * 1000, 1)
                 refresh_responses.append(item)
 
+        page.on("request", on_request)
         page.on("response", on_response)
         try:
             response = None
+            navigation_started = time.perf_counter()
             # Arm the response waiter before navigation so a very fast API
             # response cannot slip between page.goto() and the waiter.
             try:
@@ -165,6 +185,7 @@ def main() -> int:
                     timeout=30000,
                 ):
                     response = page.goto(START_URL, wait_until="commit", timeout=45000)
+                commit_elapsed_ms = round((time.perf_counter() - navigation_started) * 1000, 1)
             except PlaywrightTimeoutError:
                 # A response timeout after navigation is handled below as a
                 # missing refresh; a navigation timeout remains a page error.
@@ -173,6 +194,16 @@ def main() -> int:
 
             document_status = response.status if response else None
             final_url = page.url
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+                domcontentloaded_elapsed_ms = round((time.perf_counter() - navigation_started) * 1000, 1)
+            except PlaywrightTimeoutError:
+                pass
+            try:
+                page.wait_for_load_state("load", timeout=5000)
+                load_elapsed_ms = round((time.perf_counter() - navigation_started) * 1000, 1)
+            except PlaywrightTimeoutError:
+                pass
 
             title = page.title()
             try:
@@ -212,6 +243,13 @@ def main() -> int:
         "document_http_status": document_status,
         "page_title": title,
         "page_error": page_error,
+        "timings_ms": {
+            "navigation_to_commit": commit_elapsed_ms,
+            "navigation_to_domcontentloaded": domcontentloaded_elapsed_ms,
+            "navigation_to_load": load_elapsed_ms,
+            "refresh_request_to_response_headers": refresh_elapsed_ms,
+            "refresh_response_body_json_parse": response_body_elapsed_ms,
+        },
         "challenge_markers": challenge_hits,
         "http_error_markers": http_error_hits,
         "refresh_response_count": len(refresh_responses),
