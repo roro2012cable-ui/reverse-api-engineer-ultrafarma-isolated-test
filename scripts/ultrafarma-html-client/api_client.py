@@ -389,6 +389,8 @@ def main() -> int:
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
+    finally:
+        close_browser()
 
 
 if __name__ == "__main__":
