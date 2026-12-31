@@ -1,6 +1,10 @@
+import sys
 import unittest
+from pathlib import Path
 
-from scripts.moovit_next_browser_probe import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from moovit_next_browser_probe import (
     TARGET_STOPS,
     find_stop_records,
     summarize_stop_record,
