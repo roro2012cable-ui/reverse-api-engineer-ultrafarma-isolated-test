@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -24,6 +23,7 @@ TARGET_STOPS = {
     },
 }
 EXCLUDED_STOP = "3854822"
+REFRESH_PATH = "/index/api/nearby-next/refresh"
 CHALLENGE_MARKERS = (
     "access denied", "verify you are human", "captcha", "robot check",
     "request blocked", "acesso negado", "verifique se você é humano",
@@ -140,7 +140,7 @@ def main() -> int:
 
         def on_response(response):
             parsed = urlparse(response.url)
-            if parsed.path.endswith("/index/api/nearby-next/refresh"):
+            if parsed.path.endswith(REFRESH_PATH):
                 item = {
                     "url": response.url,
                     "http_status": response.status,
@@ -160,9 +160,17 @@ def main() -> int:
             document_status = response.status if response else None
             final_url = page.url
 
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline and not refresh_responses:
-                page.wait_for_timeout(250)
+            # Wait for the actual network response event instead of polling
+            # every 250 ms. The permanent listener above captures its JSON.
+            if not refresh_responses:
+                try:
+                    page.wait_for_event(
+                        "response",
+                        predicate=lambda item: urlparse(item.url).path.endswith(REFRESH_PATH),
+                        timeout=30000,
+                    )
+                except PlaywrightTimeoutError:
+                    pass
 
             title = page.title()
             try:
