@@ -23,41 +23,97 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 HTTP_DIAGNOSTICS: list[dict] = []
 
 
-def fetch_html(url: str, timeout: int = 25) -> str:
-    req = Request(
-        url,
-        headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
-        method="GET",
+_PLAYWRIGHT = None
+_BROWSER = None
+
+
+def _browser():
+    global _PLAYWRIGHT, _BROWSER
+    if _BROWSER is not None:
+        return _BROWSER
+    from playwright.sync_api import sync_playwright
+
+    _PLAYWRIGHT = sync_playwright().start()
+    executable = os.environ.get("PLAYWRIGHT_MCP_EXECUTABLE_PATH")
+    launch_options = {"headless": True, "args": ["--no-sandbox"]}
+    if executable and Path(executable).is_file():
+        launch_options["executable_path"] = executable
+    _BROWSER = _PLAYWRIGHT.chromium.launch(**launch_options)
+    return _BROWSER
+
+
+def fetch_html(url: str, timeout: int = 60) -> str:
+    """Load the public search page in a normal headless browser so its JS runs."""
+    browser = _browser()
+    context = browser.new_context(
+        user_agent=USER_AGENT,
+        viewport={"width": 1440, "height": 1000},
+        locale="pt-BR",
     )
-    with urlopen(req, timeout=timeout) as response:
-        if response.status != 200:
-            raise RuntimeError(f"HTTP {response.status} for {url}")
-        charset = response.headers.get_content_charset() or "utf-8"
-        raw = response.read()
-        html = raw.decode(charset, errors="replace")
+    page = context.new_page()
+    response = None
+    try:
+        response = page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            # Some storefront analytics keep connections open; the public DOM
+            # is still inspected after a bounded wait.
+            pass
+        page.wait_for_timeout(5000)
+        status = response.status if response else None
+        if status is not None and status >= 400:
+            raise RuntimeError(f"HTTP {status} for {url}")
+        html = page.content()
         soup = BeautifulSoup(html, "html.parser")
         page_text = re.sub(r"\\s+", " ", soup.get_text(" ", strip=True))
         title = soup.title.get_text(" ", strip=True) if soup.title else None
         lower_html = html.casefold()
+        anchor_samples = []
+        for anchor in soup.select("a[href]"):
+            href = anchor.get("href", "")
+            label = anchor.get_text(" ", strip=True)
+            if label and ("/produto" in href.casefold() or "/product" in href.casefold() or "product" in " ".join(anchor.get("class", [])).casefold()):
+                anchor_samples.append({"text": label[:180], "href": href[:400], "class": " ".join(anchor.get("class", []))[:200]})
+            if len(anchor_samples) >= 20:
+                break
         HTTP_DIAGNOSTICS.append({
             "requested_url": url,
-            "final_url": response.geturl(),
-            "http_status": response.status,
-            "content_type": response.headers.get("Content-Type"),
-            "content_length_bytes": len(raw),
+            "final_url": page.url,
+            "http_status": status,
+            "content_type": response.headers.get("content-type") if response else None,
+            "content_length_bytes": len(html.encode("utf-8")),
             "title": title,
-            "html_excerpt": html[:1200],
-            "visible_text_excerpt": page_text[:1200],
+            "rendered_html_excerpt": html[:3000],
+            "visible_text_excerpt": page_text[:2500],
             "product_item_class_count": len(soup.select(".product-item")),
             "product_id_attribute_count": len(soup.select("[data-product-id]")),
             "product_link_count": len(soup.select("a.product-item-link[href]")),
             "jsonld_script_count": len(soup.select('script[type="application/ld+json"]')),
+            "product_anchor_samples": anchor_samples,
             "possible_challenge_markers": {
                 marker: marker in lower_html
-                for marker in ("captcha", "cloudflare", "access denied", "robot", "verify you are human", "just a moment")
+                for marker in ("captcha", "cloudflare", "access denied", "verify you are human", "just a moment")
             },
         })
+        # Keep one rendered snapshot in the evidence artifact for selector
+        # diagnosis; this is public page HTML, not browser storage or cookies.
+        if len(HTTP_DIAGNOSTICS) == 1:
+            Path("ultrafarma-rendered-page.html").write_text(html, encoding="utf-8")
         return html
+    finally:
+        page.close()
+        context.close()
+
+
+def close_browser() -> None:
+    global _PLAYWRIGHT, _BROWSER
+    if _BROWSER is not None:
+        _BROWSER.close()
+        _BROWSER = None
+    if _PLAYWRIGHT is not None:
+        _PLAYWRIGHT.stop()
+        _PLAYWRIGHT = None
 
 
 def write_http_diagnostics() -> None:
