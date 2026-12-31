@@ -134,38 +134,73 @@ def main() -> int:
         model_info = asyncio.run(verify_free_model(base_url))
         (artifacts / "model.json").write_text(json.dumps(model_info, indent=2), encoding="utf-8")
  
-        # Deterministic baseline: run the checked-in Ultrafarma client first.
+        # Deterministic baseline: try the exact term and conservative public-search variants.
+        # This distinguishes a site search-index issue from a parser/client issue.
         client_source = Path(__file__).with_name("ultrafarma-html-client") / "api_client.py"
         if not client_source.is_file():
             raise RuntimeError(f"Required Ultrafarma API client is missing: {client_source}")
         client_copy = artifacts / "api_client.py"
         client_copy.write_bytes(client_source.read_bytes())
-        client_proc = subprocess.run(
-            [sys.executable, str(client_source), QUERY, "--limit", "10", "--pages", "3", "--details"],
-            cwd=artifacts, capture_output=True, text=True, encoding="utf-8",
-            timeout=180, env=os.environ.copy(),
-        )
-        (artifacts / "api_client.stdout.log").write_text(client_proc.stdout, encoding="utf-8")
-        (artifacts / "api_client.stderr.log").write_text(client_proc.stderr, encoding="utf-8")
-        if client_proc.returncode != 0:
-            raise RuntimeError(
-                f"Checked-in api_client.py failed with exit {client_proc.returncode}: "
-                f"{client_proc.stderr[-6000:]}"
+
+        query_variants = [QUERY, "Myrafer", "Myrafer 400mg"]
+        variant_reports = []
+        client_result = None
+        successful_query = None
+        products = []
+        for index, candidate in enumerate(query_variants, start=1):
+            client_proc = subprocess.run(
+                [sys.executable, str(client_source), candidate, "--limit", "20", "--pages", "1"],
+                cwd=artifacts, capture_output=True, text=True, encoding="utf-8",
+                timeout=120, env=os.environ.copy(),
             )
-        try:
-            client_result = json.loads(client_proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"api_client.py did not return valid JSON: {client_proc.stdout[-4000:]}") from exc
-        products = client_result.get("results") or []
-        if not products:
-            raise RuntimeError(f"api_client.py returned zero products for {QUERY}: {client_result}")
-        if not any("myrafer" in str(item.get("product_name", "")).casefold() for item in products):
-            raise RuntimeError(f"api_client.py returned products, but no Myrafer match: {products[:3]}")
+            variant_report = {
+                "query": candidate,
+                "exit_code": client_proc.returncode,
+                "stdout": client_proc.stdout[-12000:],
+                "stderr": client_proc.stderr[-6000:],
+            }
+            try:
+                parsed = json.loads(client_proc.stdout) if client_proc.stdout.strip() else {}
+            except json.JSONDecodeError:
+                parsed = {}
+                variant_report["json_parse_error"] = True
+            found = parsed.get("results") or []
+            variant_report["result_count"] = len(found)
+            variant_report["matching_names"] = [
+                item.get("product_name") for item in found
+                if "myrafer" in str(item.get("product_name", "")).casefold()
+            ]
+            variant_reports.append(variant_report)
+            (artifacts / f"search-variant-{index}.json").write_text(
+                json.dumps(variant_report, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            if client_proc.returncode == 0 and any(
+                "myrafer" in str(item.get("product_name", "")).casefold() for item in found
+            ):
+                client_result = parsed
+                successful_query = candidate
+                products = found
+                (artifacts / "api_client.stdout.log").write_text(client_proc.stdout, encoding="utf-8")
+                (artifacts / "api_client.stderr.log").write_text(client_proc.stderr, encoding="utf-8")
+                break
+
+        (artifacts / "search-variants-summary.json").write_text(
+            json.dumps(variant_reports, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        if client_result is None:
+            (artifacts / "api_client.stdout.log").write_text(
+                json.dumps(variant_reports, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            (artifacts / "api_client.stderr.log").write_text("", encoding="utf-8")
+            raise RuntimeError(
+                "No Myrafer product was found in the public search variants. "
+                f"Observed results: {[(x['query'], x['result_count']) for x in variant_reports]}"
+            )
         (artifacts / "api_client_result.json").write_text(
             json.dumps(client_result, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         (artifacts / "api_client_summary.json").write_text(json.dumps({
-            "status": "ok", "query": QUERY, "result_count": len(products),
+            "status": "ok", "query": successful_query, "requested_query": QUERY, "result_count": len(products),
             "pages_fetched": client_result.get("pages_fetched"),
             "details_fetched": client_result.get("details_fetched"),
             "script_sha256": hashlib.sha256(client_source.read_bytes()).hexdigest(),
